@@ -1,0 +1,3 @@
+nvcc -O3 -std=c++14 main.cu lenet.cu -o lenet_cuda
+
+./lenet_cuda

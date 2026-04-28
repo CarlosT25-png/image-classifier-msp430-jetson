@@ -19,6 +19,9 @@ static LeNet5 *d_lenet = NULL;
 static LeNet5 *d_deltas = NULL;
 static Feature *d_features = NULL;
 static Feature *d_errors = NULL;
+// we added a reusable batch input buffer to remove the repeated small H2D copies
+static float *d_batch_input = NULL;
+static int d_batch_input_capacity = 0;
 
 static float f32rand()
 {
@@ -49,11 +52,14 @@ void FreeCUDAModel(void)
     if (d_deltas) cudaFree(d_deltas);
     if (d_features) cudaFree(d_features);
     if (d_errors) cudaFree(d_errors);
+    if (d_batch_input) cudaFree(d_batch_input);
 
     d_lenet = NULL;
     d_deltas = NULL;
     d_features = NULL;
     d_errors = NULL;
+    d_batch_input = NULL;
+    d_batch_input_capacity = 0;
 }
 
 void Initial(LeNet5 *lenet)
@@ -131,29 +137,8 @@ __global__ void maxpool_forward_kernel(
     }
 }
 
-/* old version
-__global__ void fc_forward_kernel(
-    const float *input,
-    float *output,
-    const float *weight,
-    const float *bias,
-    int in_len,
-    int out_len)
-{
-    int o = threadIdx.x;
-    if (o < out_len)
-    {
-        float sum = 0.0f;
-        for (int i = 0; i < in_len; ++i)
-        {
-            sum += input[i] * weight[i * out_len + o];
-        }
-        output[o] = sum + bias[o];
-    }
-}
-*/
 
-// modified for bonus: optimized FC forward using parallel reduction
+// fc forward kernel optimized for more parallelization
 __global__ void fc_forward_kernel_opt(
     const float *input,
     float *output,
@@ -228,7 +213,8 @@ __global__ void fc_backward_kernel(
 
     if (blockIdx.x == 0 && threadIdx.x < out_len)
     {
-        deltas_b[threadIdx.x] = errors_next[threadIdx.x];
+        // we added a reusable batch input buffer to remove the repeated small H2D copies
+        deltas_b[threadIdx.x] += errors_next[threadIdx.x];
     }
 }
 
@@ -339,130 +325,91 @@ __global__ void relu_grad_inplace_kernel(float *errors, const float *features, i
     }
 }
 
-__global__ void update_params_kernel(float *param, const float *grad, int n, float lr)
+__global__ void update_params_kernel(float *param, const float *grad, int n, float lr, float grad_scale)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n)
     {
-        param[i] -= lr * grad[i];
+        param[i] -= lr * grad[i] * grad_scale;
     }
 }
 
-uint8 Predict_GPU(LeNet5 *lenet, image input, uint8 count)
+static void EnsureBatchInputCapacity(int batchSize)
 {
-    (void)lenet;
+    const int img_size = INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0;
+    const int needed = batchSize * img_size;
 
-    CUDA_CHECK(cudaMemset(d_features, 0, sizeof(Feature)));
-
-    float h_input[INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0] = {0};
-    for (int y = 0; y < 32; ++y)
+    if (needed <= d_batch_input_capacity)
     {
-        for (int x = 0; x < 32; ++x)
-        {
-            h_input[y * 32 + x] = (float)input[y][x] / 255.0f;
-        }
+        return;
     }
 
-    CUDA_CHECK(cudaMemcpy(d_features->input, h_input, sizeof(h_input), cudaMemcpyHostToDevice));
+    if (d_batch_input)
+    {
+        CUDA_CHECK(cudaFree(d_batch_input));
+        d_batch_input = NULL;
+    }
 
-    dim3 block(32, 8); // modified for bonus: tuned block size
+    CUDA_CHECK(cudaMalloc((void **)&d_batch_input, (size_t)needed * sizeof(float)));
+    d_batch_input_capacity = needed;
+}
 
-    // modified for bonus: grid now matches block.x/block.y
-    dim3 grid1((LENGTH_FEATURE1 + block.x - 1) / block.x,
-               (LENGTH_FEATURE1 + block.y - 1) / block.y,
-               LAYER1);
-    conv_forward_kernel<<<grid1, block>>>(
-        (float *)d_features->input,
-        (float *)d_features->layer1,
-        (float *)d_lenet->weight0_1,
-        (float *)d_lenet->bias0_1,
-        INPUT, LAYER1, LENGTH_FEATURE0, LENGTH_FEATURE1);
+static void ApplyModelUpdate(float grad_scale)
+{
+    // reusable update kernel to support 1/batchSize scaling
+    int threads = 256;
 
-    dim3 grid2((LENGTH_FEATURE2 + block.x - 1) / block.x,
-               (LENGTH_FEATURE2 + block.y - 1) / block.y,
-               LAYER2);
-    maxpool_forward_kernel<<<grid2, block>>>(
-        (float *)d_features->layer1,
-        (float *)d_features->layer2,
-        LAYER2, LENGTH_FEATURE1, LENGTH_FEATURE2);
+    int n1 = sizeof(d_lenet->weight0_1) / sizeof(float);
+    update_params_kernel<<<(n1 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->weight0_1, (float *)d_deltas->weight0_1, n1, ALPHA, grad_scale);
 
-    dim3 grid3((LENGTH_FEATURE3 + block.x - 1) / block.x,
-               (LENGTH_FEATURE3 + block.y - 1) / block.y,
-               LAYER3);
-    conv_forward_kernel<<<grid3, block>>>(
-        (float *)d_features->layer2,
-        (float *)d_features->layer3,
-        (float *)d_lenet->weight2_3,
-        (float *)d_lenet->bias2_3,
-        LAYER2, LAYER3, LENGTH_FEATURE2, LENGTH_FEATURE3);
+    int n2 = sizeof(d_lenet->weight2_3) / sizeof(float);
+    update_params_kernel<<<(n2 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->weight2_3, (float *)d_deltas->weight2_3, n2, ALPHA, grad_scale);
 
-    dim3 grid4((LENGTH_FEATURE4 + block.x - 1) / block.x,
-               (LENGTH_FEATURE4 + block.y - 1) / block.y,
-               LAYER4);
-    maxpool_forward_kernel<<<grid4, block>>>(
-        (float *)d_features->layer3,
-        (float *)d_features->layer4,
-        LAYER4, LENGTH_FEATURE3, LENGTH_FEATURE4);
+    int n3 = sizeof(d_lenet->weight4_5) / sizeof(float);
+    update_params_kernel<<<(n3 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->weight4_5, (float *)d_deltas->weight4_5, n3, ALPHA, grad_scale);
 
-    dim3 grid5((LENGTH_FEATURE5 + block.x - 1) / block.x,
-               (LENGTH_FEATURE5 + block.y - 1) / block.y,
-               LAYER5);
-    conv_forward_kernel<<<grid5, block>>>(
-        (float *)d_features->layer4,
-        (float *)d_features->layer5,
-        (float *)d_lenet->weight4_5,
-        (float *)d_lenet->bias4_5,
-        LAYER4, LAYER5, LENGTH_FEATURE4, LENGTH_FEATURE5);
+    int n4 = sizeof(d_lenet->weight5_6) / sizeof(float);
+    update_params_kernel<<<(n4 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->weight5_6, (float *)d_deltas->weight5_6, n4, ALPHA, grad_scale);
 
-    fc_forward_kernel_opt<<<OUTPUT, 256>>>(
-        (float *)d_features->layer5,
-        (float *)d_features->output,
-        (float *)d_lenet->weight5_6,
-        (float *)d_lenet->bias5_6,
-        LAYER5 * LENGTH_FEATURE5 * LENGTH_FEATURE5,
-        OUTPUT);
+    int nb1 = sizeof(d_lenet->bias0_1) / sizeof(float);
+    update_params_kernel<<<(nb1 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->bias0_1, (float *)d_deltas->bias0_1, nb1, ALPHA, grad_scale);
+
+    int nb2 = sizeof(d_lenet->bias2_3) / sizeof(float);
+    update_params_kernel<<<(nb2 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->bias2_3, (float *)d_deltas->bias2_3, nb2, ALPHA, grad_scale);
+
+    int nb3 = sizeof(d_lenet->bias4_5) / sizeof(float);
+    update_params_kernel<<<(nb3 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->bias4_5, (float *)d_deltas->bias4_5, nb3, ALPHA, grad_scale);
+
+    int nb4 = sizeof(d_lenet->bias5_6) / sizeof(float);
+    update_params_kernel<<<(nb4 + threads - 1) / threads, threads>>>(
+        (float *)d_lenet->bias5_6, (float *)d_deltas->bias5_6, nb4, ALPHA, grad_scale);
 
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
-
-    float h_output[OUTPUT];
-    CUDA_CHECK(cudaMemcpy(h_output, d_features->output, sizeof(h_output), cudaMemcpyDeviceToHost));
-
-    uint8 result = 0;
-    float maxvalue = h_output[0];
-
-    for (uint8 i = 1; i < count; ++i)
-    {
-        if (h_output[i] > maxvalue)
-        {
-            maxvalue = h_output[i];
-            result = i;
-        }
-    }
-
-    return result;
 }
 
-void Train_GPU(LeNet5 *lenet, image input, uint8 label)
+static void Train_GPU_FromDeviceInput(uint8 label, const float *d_input_ptr, int reset_deltas, int apply_update, float grad_scale)
 {
-    (void)lenet;
-
     CUDA_CHECK(cudaMemset(d_features, 0, sizeof(Feature)));
     CUDA_CHECK(cudaMemset(d_errors, 0, sizeof(Feature)));
-    CUDA_CHECK(cudaMemset(d_deltas, 0, sizeof(LeNet5)));
-
-    float h_input[INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0] = {0};
-    for (int y = 0; y < 32; ++y)
+    if (reset_deltas)
     {
-        for (int x = 0; x < 32; ++x)
-        {
-            h_input[y * 32 + x] = (float)input[y][x] / 255.0f;
-        }
+        CUDA_CHECK(cudaMemset(d_deltas, 0, sizeof(LeNet5)));
     }
 
-    CUDA_CHECK(cudaMemcpy(d_features->input, h_input, sizeof(h_input), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy((float *)d_features->input,
+                          d_input_ptr,
+                          INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0 * sizeof(float),
+                          cudaMemcpyDeviceToDevice));
 
-    dim3 block(32, 8); // modified for bonus: tuned block size
+    dim3 block(32, 8); // new tuned block size
 
     // modified for bonus: grid now matches block.x/block.y
     dim3 grid1((LENGTH_FEATURE1 + block.x - 1) / block.x,
@@ -603,48 +550,164 @@ void Train_GPU(LeNet5 *lenet, image input, uint8 label)
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    int threads = 256;
+    if (apply_update)
+    {
+        ApplyModelUpdate(grad_scale);
+    }
+}
 
-    int n1 = sizeof(d_lenet->weight0_1) / sizeof(float);
-    update_params_kernel<<<(n1 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->weight0_1, (float *)d_deltas->weight0_1, n1, ALPHA);
+uint8 Predict_GPU(LeNet5 *lenet, image input, uint8 count)
+{
+    (void)lenet;
 
-    int n2 = sizeof(d_lenet->weight2_3) / sizeof(float);
-    update_params_kernel<<<(n2 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->weight2_3, (float *)d_deltas->weight2_3, n2, ALPHA);
+    CUDA_CHECK(cudaMemset(d_features, 0, sizeof(Feature)));
 
-    int n3 = sizeof(d_lenet->weight4_5) / sizeof(float);
-    update_params_kernel<<<(n3 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->weight4_5, (float *)d_deltas->weight4_5, n3, ALPHA);
+    float h_input[INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0] = {0};
+    for (int y = 0; y < 32; ++y)
+    {
+        for (int x = 0; x < 32; ++x)
+        {
+            h_input[y * 32 + x] = (float)input[y][x] / 255.0f;
+        }
+    }
 
-    int n4 = sizeof(d_lenet->weight5_6) / sizeof(float);
-    update_params_kernel<<<(n4 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->weight5_6, (float *)d_deltas->weight5_6, n4, ALPHA);
+    CUDA_CHECK(cudaMemcpy(d_features->input, h_input, sizeof(h_input), cudaMemcpyHostToDevice));
 
-    int nb1 = sizeof(d_lenet->bias0_1) / sizeof(float);
-    update_params_kernel<<<(nb1 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->bias0_1, (float *)d_deltas->bias0_1, nb1, ALPHA);
+    dim3 block(32, 8); // new tuned block size
 
-    int nb2 = sizeof(d_lenet->bias2_3) / sizeof(float);
-    update_params_kernel<<<(nb2 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->bias2_3, (float *)d_deltas->bias2_3, nb2, ALPHA);
+    // new grid size now matches block.x/block.y
+    dim3 grid1((LENGTH_FEATURE1 + block.x - 1) / block.x,
+               (LENGTH_FEATURE1 + block.y - 1) / block.y,
+               LAYER1);
+    conv_forward_kernel<<<grid1, block>>>(
+        (float *)d_features->input,
+        (float *)d_features->layer1,
+        (float *)d_lenet->weight0_1,
+        (float *)d_lenet->bias0_1,
+        INPUT, LAYER1, LENGTH_FEATURE0, LENGTH_FEATURE1);
 
-    int nb3 = sizeof(d_lenet->bias4_5) / sizeof(float);
-    update_params_kernel<<<(nb3 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->bias4_5, (float *)d_deltas->bias4_5, nb3, ALPHA);
+    dim3 grid2((LENGTH_FEATURE2 + block.x - 1) / block.x,
+               (LENGTH_FEATURE2 + block.y - 1) / block.y,
+               LAYER2);
+    maxpool_forward_kernel<<<grid2, block>>>(
+        (float *)d_features->layer1,
+        (float *)d_features->layer2,
+        LAYER2, LENGTH_FEATURE1, LENGTH_FEATURE2);
 
-    int nb4 = sizeof(d_lenet->bias5_6) / sizeof(float);
-    update_params_kernel<<<(nb4 + threads - 1) / threads, threads>>>(
-        (float *)d_lenet->bias5_6, (float *)d_deltas->bias5_6, nb4, ALPHA);
+    dim3 grid3((LENGTH_FEATURE3 + block.x - 1) / block.x,
+               (LENGTH_FEATURE3 + block.y - 1) / block.y,
+               LAYER3);
+    conv_forward_kernel<<<grid3, block>>>(
+        (float *)d_features->layer2,
+        (float *)d_features->layer3,
+        (float *)d_lenet->weight2_3,
+        (float *)d_lenet->bias2_3,
+        LAYER2, LAYER3, LENGTH_FEATURE2, LENGTH_FEATURE3);
+
+    dim3 grid4((LENGTH_FEATURE4 + block.x - 1) / block.x,
+               (LENGTH_FEATURE4 + block.y - 1) / block.y,
+               LAYER4);
+    maxpool_forward_kernel<<<grid4, block>>>(
+        (float *)d_features->layer3,
+        (float *)d_features->layer4,
+        LAYER4, LENGTH_FEATURE3, LENGTH_FEATURE4);
+
+    dim3 grid5((LENGTH_FEATURE5 + block.x - 1) / block.x,
+               (LENGTH_FEATURE5 + block.y - 1) / block.y,
+               LAYER5);
+    conv_forward_kernel<<<grid5, block>>>(
+        (float *)d_features->layer4,
+        (float *)d_features->layer5,
+        (float *)d_lenet->weight4_5,
+        (float *)d_lenet->bias4_5,
+        LAYER4, LAYER5, LENGTH_FEATURE4, LENGTH_FEATURE5);
+
+    fc_forward_kernel_opt<<<OUTPUT, 256>>>(
+        (float *)d_features->layer5,
+        (float *)d_features->output,
+        (float *)d_lenet->weight5_6,
+        (float *)d_lenet->bias5_6,
+        LAYER5 * LENGTH_FEATURE5 * LENGTH_FEATURE5,
+        OUTPUT);
 
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    float h_output[OUTPUT];
+    CUDA_CHECK(cudaMemcpy(h_output, d_features->output, sizeof(h_output), cudaMemcpyDeviceToHost));
+
+    uint8 result = 0;
+    float maxvalue = h_output[0];
+
+    for (uint8 i = 1; i < count; ++i)
+    {
+        if (h_output[i] > maxvalue)
+        {
+            maxvalue = h_output[i];
+            result = i;
+        }
+    }
+
+    return result;
+}
+
+void Train_GPU(LeNet5 *lenet, image input, uint8 label)
+{
+    (void)lenet;
+
+    float h_input[INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0] = {0};
+    for (int y = 0; y < 32; ++y)
+    {
+        for (int x = 0; x < 32; ++x)
+        {
+            h_input[y * 32 + x] = (float)input[y][x] / 255.0f;
+        }
+    }
+
+    EnsureBatchInputCapacity(1);
+    CUDA_CHECK(cudaMemcpy(d_batch_input, h_input, sizeof(h_input), cudaMemcpyHostToDevice));
+    Train_GPU_FromDeviceInput(label, d_batch_input, 1, 1, 1.0f);
 }
 
 void TrainBatch_GPU(LeNet5 *lenet, image *inputs, uint8 *labels, int batchSize)
 {
-    for (int i = 0; i < batchSize; ++i)
+    (void)lenet;
+
+    const int img_size = INPUT * LENGTH_FEATURE0 * LENGTH_FEATURE0;
+    const size_t batch_input_bytes = (size_t)batchSize * img_size * sizeof(float);
+    float *h_input_batch = (float *)malloc(batch_input_bytes);
+    if (!h_input_batch)
     {
-        Train_GPU(lenet, inputs[i], labels[i]);
+        fprintf(stderr, "Host batch buffer allocation failed.\n");
+        exit(1);
     }
+
+    for (int b = 0; b < batchSize; ++b)
+    {
+        float *dst = h_input_batch + b * img_size;
+        for (int y = 0; y < 32; ++y)
+        {
+            for (int x = 0; x < 32; ++x)
+            {
+                dst[y * 32 + x] = (float)inputs[b][y][x] / 255.0f;
+            }
+        }
+    }
+
+    EnsureBatchInputCapacity(batchSize);
+    // single batched H2D transfer for all inputs in the mini-batch
+    CUDA_CHECK(cudaMemcpy(d_batch_input, h_input_batch, batch_input_bytes, cudaMemcpyHostToDevice));
+    // we reset model gradients once per mini-batch, not once per sample
+    CUDA_CHECK(cudaMemset(d_deltas, 0, sizeof(LeNet5)));
+
+    for (int b = 0; b < batchSize; ++b)
+    {
+        const float *d_input_ptr = d_batch_input + b * img_size;
+        // we accumulate gradients only, defer optimizer step until batch end
+        Train_GPU_FromDeviceInput(labels[b], d_input_ptr, 0, 0, 1.0f);
+    }
+    // we update the model once per mini batch with averaged gradients
+    ApplyModelUpdate(1.0f / (float)batchSize);
+
+    free(h_input_batch);
 }
