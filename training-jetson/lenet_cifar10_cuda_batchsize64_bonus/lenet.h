@@ -51,6 +51,9 @@ void TrainBatch_GPU(LeNet5 *lenet, image *inputs, uint8 *labels, int batchSize);
 void Train_GPU(LeNet5 *lenet, image input, uint8 label);
 uint8 Predict_GPU(LeNet5 *lenet, image input, uint8 count);
 
+/* Batched inference (chunked on GPU); returns number of correct predictions. */
+int EvaluateTestBatched_GPU(LeNet5 *lenet, image *test_data, uint8 *test_label, int total_size);
+
 void Initial(LeNet5 *lenet);
 
 void InitCUDAModel(LeNet5 *lenet);

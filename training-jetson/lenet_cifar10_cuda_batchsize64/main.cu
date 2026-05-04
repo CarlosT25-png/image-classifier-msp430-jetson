@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
+#include <chrono>
 #include <cuda_runtime.h>
 
 #define FILE_TRAIN_IMAGE1    "data_batch_1.bin"
@@ -18,11 +19,6 @@
 #define COUNT_TEST           10000
 #define COUNT_BATCH          10000
 
-/*
- * Read CIFAR-10 binary data.
- * Each record is 1 label byte + 3072 image bytes (RGB channels).
- * Here the RGB image is converted to grayscale and stored as 32x32.
- */
 int read_data(unsigned char (*data)[32][32], unsigned char label[],
               const int count, const char data_file[], const char label_file[])
 {
@@ -57,9 +53,6 @@ int read_data(unsigned char (*data)[32][32], unsigned char label[],
     return 0;
 }
 
-/*
- * Read all five CIFAR-10 training batch files.
- */
 int read_train_data(unsigned char (*data)[32][32], unsigned char label[])
 {
     const char *train_files[] = {
@@ -86,10 +79,6 @@ int read_train_data(unsigned char (*data)[32][32], unsigned char label[])
     return 0;
 }
 
-/*
- * Train the model on the full training set in mini-batches.
- * Note: TrainBatch_GPU currently updates weights internally.
- */
 void training(LeNet5 *lenet, image *train_data, uint8 *train_label,
               int batch_size, int total_size)
 {
@@ -105,9 +94,6 @@ void training(LeNet5 *lenet, image *train_data, uint8 *train_label,
     }
 }
 
-/*
- * Evaluate the model on the test set and return the number of correct predictions.
- */
 int testing(LeNet5 *lenet, image *test_data, uint8 *test_label, int total_size)
 {
     int right = 0, percent = 0;
@@ -127,9 +113,6 @@ int testing(LeNet5 *lenet, image *test_data, uint8 *test_label, int total_size)
     return right;
 }
 
-/*
- * Save the current model parameters to disk.
- */
 int save(LeNet5 *lenet, char filename[])
 {
     FILE *fp = fopen(filename, "wb");
@@ -140,9 +123,6 @@ int save(LeNet5 *lenet, char filename[])
     return 0;
 }
 
-/*
- * Load model parameters from disk.
- */
 int load(LeNet5 *lenet, char filename[])
 {
     FILE *fp = fopen(filename, "rb");
@@ -195,7 +175,6 @@ void foo()
         return;
     }
 
-    // Allocate host-side model structure
     LeNet5 *lenet = (LeNet5 *)malloc(sizeof(LeNet5));
     if (!lenet)
     {
@@ -208,16 +187,9 @@ void foo()
         return;
     }
 
-    /*
-     * If model.dat exists, load it.
-     * Otherwise initialize a new model.
-     *
-     * If you want a completely fresh training run, delete model.dat before running.
-     */
     if (load(lenet, LENET_FILE))
         Initial(lenet);
 
-    // Initialize device-side model
     InitCUDAModel(lenet);
 
     int epoch = 50;
@@ -225,7 +197,7 @@ void foo()
     float best_acc = 0.0f;
 
     cudaDeviceSynchronize();
-    clock_t start = clock();
+    auto wall_start = std::chrono::steady_clock::now();
 
     for (int e = 0; e < epoch; ++e)
     {
@@ -236,17 +208,12 @@ void foo()
 
         cudaDeviceSynchronize();
 
-        // Test after each epoch
         int right = testing(lenet, test_data, test_label, COUNT_TEST);
         float acc = 100.0f * right / COUNT_TEST;
 
         printf("%d/%d\n", right, COUNT_TEST);
         printf("Accuracy: %.2f%%\n", acc);
 
-        /*
-         * Save only the best model.
-         * This guarantees that model.dat always contains the highest-accuracy model seen so far.
-         */
         if (acc > best_acc)
         {
             best_acc = acc;
@@ -258,9 +225,11 @@ void foo()
     }
 
     cudaDeviceSynchronize();
-    double elapsed_ms = 1000.0 * (double)(clock() - start) / CLOCKS_PER_SEC;
+    auto wall_end = std::chrono::steady_clock::now();
+    double elapsed_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
 
-    printf("Total CUDA Training Time: %.2f ms\n", elapsed_ms);
+    printf("Total wall time (train+test x %d epochs): %.2f ms (%.2f min)\n",
+           epoch, elapsed_ms, elapsed_ms / 60000.0);
     printf("Best Accuracy: %.2f%%\n", best_acc);
 
     FreeCUDAModel();
